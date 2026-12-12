@@ -2,6 +2,8 @@
 
 import React, { useEffect, useState, useCallback, useMemo } from "react";
 import { supabase } from "@/lib/supabase";
+import { useAuth } from "@/lib/auth-context";
+import { inicioDoDiaLocalISO } from "@/lib/date-utils";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -25,6 +27,11 @@ import {
   Timer,
   Loader2,
   X,
+  MapPin,
+  Store,
+  Wallet,
+  Undo2,
+  Banknote,
 } from "lucide-react";
 
 type StatusOS =
@@ -68,6 +75,15 @@ interface Cliente {
   telefone: string | null;
 }
 
+type TipoAtendimento = "Interno" | "Externo";
+type PagamentoStatus = "Pendente" | "Pago" | "Legado";
+
+const FORMAS_PAGAMENTO = ["Dinheiro", "Pix", "Cartão de Débito", "Cartão de Crédito", "Transferência"] as const;
+type FormaPagamento = (typeof FORMAS_PAGAMENTO)[number];
+
+const brl = (valor: number) =>
+  "R$ " + Number(valor).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
 interface OS {
   id: string;
   numero: number;
@@ -89,8 +105,23 @@ interface OS {
   previsao_entrega: string | null;
   data_entrega: string | null;
   garantia_dias: number;
+  tipo_atendimento: TipoAtendimento;
+  atendimento_endereco: string | null;
+  atendimento_numero: string | null;
+  atendimento_bairro: string | null;
+  atendimento_complemento: string | null;
+  atendimento_observacoes: string | null;
+  pagamento_status: PagamentoStatus;
+  valor_recebido: number;
+  pagamento_forma: string | null;
+  pago_em: string | null;
   clientes?: { nome: string; telefone: string | null } | null;
 }
+
+// Estados em que a OS já pode ser cobrada (o pagamento é independente do status operacional)
+const STATUS_COBRAVEIS: StatusOS[] = ["Pronta para retirada", "Entregue"];
+
+type FiltroOS = StatusOS | "todos" | "pendente_pagamento" | "paga";
 
 const FORM_NOVA_VAZIO = {
   cliente_id: "",
@@ -103,16 +134,26 @@ const FORM_NOVA_VAZIO = {
   defeito_informado: "",
   previsao_entrega: "",
   garantia_dias: "30",
+  tipo_atendimento: "" as "" | TipoAtendimento,
+  atendimento_endereco: "",
+  atendimento_numero: "",
+  atendimento_bairro: "",
+  atendimento_complemento: "",
+  atendimento_observacoes: "",
 };
 
 export default function OSPage() {
+  const { user } = useAuth();
+  const isAdmin = user?.perfil === "Administrador";
+
   const [ordens, setOrdens] = useState<OS[]>([]);
+  const [recebidoHoje, setRecebidoHoje] = useState(0);
   const [clientes, setClientes] = useState<Cliente[]>([]);
   const [loading, setLoading] = useState(true);
   const [erro, setErro] = useState<string | null>(null);
 
   const [busca, setBusca] = useState("");
-  const [filtroStatus, setFiltroStatus] = useState<StatusOS | "todos">("todos");
+  const [filtroStatus, setFiltroStatus] = useState<FiltroOS>("todos");
 
   // Dialog Nova OS
   const [dialogNovaAberto, setDialogNovaAberto] = useState(false);
@@ -133,18 +174,38 @@ export default function OSPage() {
     valor_mao_obra: "0",
     valor_pecas: "0",
     previsao_entrega: "",
+    atendimento_endereco: "",
+    atendimento_numero: "",
+    atendimento_bairro: "",
+    atendimento_complemento: "",
+    atendimento_observacoes: "",
   });
+
+  // Recebimento / estorno (painel dentro do diálogo de detalhes)
+  const [painelPagamento, setPainelPagamento] = useState<null | "receber" | "estornar">(null);
+  const [formaPagamentoOS, setFormaPagamentoOS] = useState<FormaPagamento>("Dinheiro");
+  const [motivoEstorno, setMotivoEstorno] = useState("");
+  const [processandoPagamento, setProcessandoPagamento] = useState(false);
+  const [msgPagamento, setMsgPagamento] = useState<{ tipo: "erro" | "ok"; texto: string } | null>(null);
 
   const carregarDados = useCallback(async () => {
     setLoading(true);
     setErro(null);
 
-    const [{ data: osData, error: osErro }, { data: clientesData }] = await Promise.all([
+    const [{ data: osData, error: osErro }, { data: clientesData }, { data: recebidoData }] = await Promise.all([
       supabase
         .from("ordens_servico")
         .select("*, clientes(nome, telefone)")
         .order("data_entrada", { ascending: false }),
       supabase.from("clientes").select("id, nome, telefone").order("nome"),
+      // Entradas de OS de hoje que continuam valendo (as estornadas não contam)
+      supabase
+        .from("movimentacoes_caixa")
+        .select("valor")
+        .eq("origem", "Ordem de Serviço")
+        .eq("tipo", "Entrada")
+        .eq("estornada", false)
+        .gte("data", inicioDoDiaLocalISO()),
     ]);
 
     if (osErro) {
@@ -155,6 +216,7 @@ export default function OSPage() {
 
     setOrdens((osData ?? []) as unknown as OS[]);
     setClientes((clientesData ?? []) as Cliente[]);
+    setRecebidoHoje((recebidoData ?? []).reduce((acc, m) => acc + Number(m.valor), 0));
     setLoading(false);
   }, []);
 
@@ -194,6 +256,18 @@ export default function OSPage() {
       setErro("Marca, modelo e defeito informado são obrigatórios.");
       return;
     }
+    if (!formNova.tipo_atendimento) {
+      setErro("Escolha o tipo de atendimento: serviço interno ou externo.");
+      return;
+    }
+    const externo = formNova.tipo_atendimento === "Externo";
+    if (
+      externo &&
+      (!formNova.atendimento_endereco.trim() || !formNova.atendimento_numero.trim() || !formNova.atendimento_bairro.trim())
+    ) {
+      setErro("No serviço externo, informe endereço, número e bairro do atendimento.");
+      return;
+    }
 
     setSalvandoNova(true);
     const { error } = await supabase.from("ordens_servico").insert({
@@ -207,6 +281,12 @@ export default function OSPage() {
       defeito_informado: formNova.defeito_informado.trim(),
       previsao_entrega: formNova.previsao_entrega || null,
       garantia_dias: Number(formNova.garantia_dias) || 30,
+      tipo_atendimento: formNova.tipo_atendimento,
+      atendimento_endereco: externo ? formNova.atendimento_endereco.trim() : null,
+      atendimento_numero: externo ? formNova.atendimento_numero.trim() : null,
+      atendimento_bairro: externo ? formNova.atendimento_bairro.trim() : null,
+      atendimento_complemento: externo ? formNova.atendimento_complemento.trim() || null : null,
+      atendimento_observacoes: externo ? formNova.atendimento_observacoes.trim() || null : null,
     });
 
     setSalvandoNova(false);
@@ -227,15 +307,50 @@ export default function OSPage() {
       valor_mao_obra: String(os.valor_mao_obra),
       valor_pecas: String(os.valor_pecas),
       previsao_entrega: os.previsao_entrega ? os.previsao_entrega.slice(0, 10) : "",
+      atendimento_endereco: os.atendimento_endereco ?? "",
+      atendimento_numero: os.atendimento_numero ?? "",
+      atendimento_bairro: os.atendimento_bairro ?? "",
+      atendimento_complemento: os.atendimento_complemento ?? "",
+      atendimento_observacoes: os.atendimento_observacoes ?? "",
     });
     setErro(null);
+    setPainelPagamento(null);
+    setMsgPagamento(null);
+    setMotivoEstorno("");
     setDialogDetalheAberto(true);
   };
+
+  // Abre direto uma OS quando o endereço traz ?abrir=<id> (link "Ver OS" do histórico do caixa)
+  useEffect(() => {
+    if (loading || ordens.length === 0) return;
+    const alvo = new URLSearchParams(window.location.search).get("abrir");
+    if (!alvo) return;
+    const os = ordens.find((o) => o.id === alvo);
+    window.history.replaceState(null, "", window.location.pathname);
+    if (os) abrirDetalhe(os);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loading, ordens]);
 
   const handleSalvarDetalhe = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!osSelecionada) return;
     setErro(null);
+
+    const jaPaga = osSelecionada.pagamento_status === "Pago";
+    const externa = osSelecionada.tipo_atendimento === "Externo";
+
+    if (jaPaga && formDetalhe.status === "Cancelada") {
+      setErro("Esta OS já foi paga. Estorne o pagamento antes de cancelar.");
+      return;
+    }
+    if (
+      externa &&
+      (!formDetalhe.atendimento_endereco.trim() || !formDetalhe.atendimento_numero.trim() || !formDetalhe.atendimento_bairro.trim())
+    ) {
+      setErro("No serviço externo, endereço, número e bairro do atendimento são obrigatórios.");
+      return;
+    }
+
     setSalvandoDetalhe(true);
 
     const maoObra = Number(formDetalhe.valor_mao_obra) || 0;
@@ -247,11 +362,23 @@ export default function OSPage() {
       status: formDetalhe.status,
       diagnostico: formDetalhe.diagnostico.trim() || null,
       servico_executado: formDetalhe.servico_executado.trim() || null,
-      valor_mao_obra: maoObra,
-      valor_pecas: pecas,
-      valor_total: total,
       previsao_entrega: formDetalhe.previsao_entrega || null,
     };
+
+    // OS já paga tem os valores "congelados" (só mudam depois de estornar o pagamento)
+    if (!jaPaga) {
+      payload.valor_mao_obra = maoObra;
+      payload.valor_pecas = pecas;
+      payload.valor_total = total;
+    }
+
+    if (externa) {
+      payload.atendimento_endereco = formDetalhe.atendimento_endereco.trim();
+      payload.atendimento_numero = formDetalhe.atendimento_numero.trim();
+      payload.atendimento_bairro = formDetalhe.atendimento_bairro.trim();
+      payload.atendimento_complemento = formDetalhe.atendimento_complemento.trim() || null;
+      payload.atendimento_observacoes = formDetalhe.atendimento_observacoes.trim() || null;
+    }
 
     if (passandoParaEntregue) {
       payload.data_entrega = new Date().toISOString();
@@ -284,6 +411,94 @@ export default function OSPage() {
     carregarDados();
   };
 
+  // Situação do pagamento (independente do status operacional da OS)
+  const situacaoPagamento = (os: OS) => {
+    if (os.status === "Cancelada")
+      return { rotulo: "OS cancelada", classe: "bg-destructive/10 text-destructive", pendente: 0 };
+    if (os.pagamento_status === "Pago")
+      return { rotulo: "Paga", classe: "bg-emerald-500/10 text-emerald-600", pendente: 0 };
+    if (os.pagamento_status === "Legado")
+      return { rotulo: "Sem registro (anterior ao controle)", classe: "bg-slate-500/10 text-slate-500", pendente: 0 };
+    if (!STATUS_COBRAVEIS.includes(os.status))
+      return { rotulo: "Aguardando conclusão do serviço", classe: "bg-slate-500/10 text-slate-500", pendente: 0 };
+    if (Number(os.valor_total) <= 0)
+      return { rotulo: "Sem valor informado", classe: "bg-slate-500/10 text-slate-500", pendente: 0 };
+    return { rotulo: "Pendente de pagamento", classe: "bg-amber-500/10 text-amber-600", pendente: Number(os.valor_total) };
+  };
+
+  const recarregarSelecionada = async (id: string) => {
+    const { data } = await supabase.from("ordens_servico").select("*, clientes(nome, telefone)").eq("id", id).single();
+    if (data) setOsSelecionada(data as unknown as OS);
+  };
+
+  const handleReceberPagamento = async () => {
+    if (!osSelecionada || processandoPagamento) return;
+    setProcessandoPagamento(true);
+    setMsgPagamento(null);
+
+    // O valor NÃO é enviado: o banco usa o total gravado na OS e confere tudo (caixa aberto, OS pronta, não paga)
+    const { error } = await supabase.rpc("receber_pagamento_os", {
+      p_os_id: osSelecionada.id,
+      p_forma_pagamento: formaPagamentoOS,
+    });
+
+    setProcessandoPagamento(false);
+
+    if (error) {
+      setMsgPagamento({ tipo: "erro", texto: error.message });
+      await recarregarSelecionada(osSelecionada.id);
+      carregarDados();
+      return;
+    }
+
+    setPainelPagamento(null);
+    setMsgPagamento({
+      tipo: "ok",
+      texto: `Pagamento de ${brl(osSelecionada.valor_total)} recebido (${formaPagamentoOS}) e lançado no caixa.`,
+    });
+    await recarregarSelecionada(osSelecionada.id);
+    carregarDados();
+  };
+
+  const handleEstornarPagamento = async () => {
+    if (!osSelecionada || processandoPagamento) return;
+    if (!motivoEstorno.trim()) {
+      setMsgPagamento({ tipo: "erro", texto: "Informe o motivo do estorno." });
+      return;
+    }
+    setProcessandoPagamento(true);
+    setMsgPagamento(null);
+
+    const { error } = await supabase.rpc("estornar_pagamento_os", {
+      p_os_id: osSelecionada.id,
+      p_motivo: motivoEstorno.trim(),
+    });
+
+    setProcessandoPagamento(false);
+
+    if (error) {
+      setMsgPagamento({ tipo: "erro", texto: error.message });
+      await recarregarSelecionada(osSelecionada.id);
+      carregarDados();
+      return;
+    }
+
+    setPainelPagamento(null);
+    setMotivoEstorno("");
+    setMsgPagamento({
+      tipo: "ok",
+      texto: "Pagamento estornado. O histórico foi mantido e a saída do estorno foi lançada no caixa.",
+    });
+    await recarregarSelecionada(osSelecionada.id);
+    carregarDados();
+  };
+
+  // Pronta/entregue, com valor, ainda não paga (OS "Legado" e canceladas não entram)
+  const pendenteDePagamento = (os: OS) =>
+    os.pagamento_status === "Pendente" &&
+    STATUS_COBRAVEIS.includes(os.status) &&
+    Number(os.valor_total) > 0;
+
   const osFiltradas = ordens.filter((os) => {
     const termo = busca.toLowerCase();
     const matchBusca =
@@ -291,13 +506,28 @@ export default function OSPage() {
       os.marca_maquina.toLowerCase().includes(termo) ||
       os.modelo_maquina.toLowerCase().includes(termo) ||
       String(os.numero).includes(busca);
-    const matchStatus = filtroStatus === "todos" || os.status === filtroStatus;
+    const matchStatus =
+      filtroStatus === "todos"
+        ? true
+        : filtroStatus === "pendente_pagamento"
+          ? pendenteDePagamento(os)
+          : filtroStatus === "paga"
+            ? os.pagamento_status === "Pago"
+            : os.status === filtroStatus;
     return matchBusca && matchStatus;
   });
 
   const abertas = ordens.filter((os) => os.status !== "Entregue" && os.status !== "Cancelada").length;
   const prontas = ordens.filter((os) => os.status === "Pronta para retirada").length;
   const emManutencao = ordens.filter((os) => os.status === "Em manutenção" || os.status === "Aguardando peças").length;
+
+  // Indicadores da assistência técnica (dados reais; OS não paga nunca conta como recebida)
+  const osValidas = ordens.filter((os) => os.status !== "Cancelada");
+  const internas = osValidas.filter((os) => os.tipo_atendimento === "Interno");
+  const externas = osValidas.filter((os) => os.tipo_atendimento === "Externo");
+  const emAberto = (os: OS) => os.status !== "Entregue" && os.status !== "Cancelada";
+  const pendentes = ordens.filter(pendenteDePagamento);
+  const valorPendente = pendentes.reduce((acc, os) => acc + Number(os.valor_total), 0);
 
   const hojeStr = new Date().toDateString();
   const entreguesHoje = ordens.filter((os) => os.data_entrega && new Date(os.data_entrega).toDateString() === hojeStr).length;
@@ -307,6 +537,13 @@ export default function OSPage() {
     const inicio = new Date(os.data_entrada);
     return Math.floor((fim.getTime() - inicio.getTime()) / (1000 * 60 * 60 * 24));
   };
+
+  // Há mudança de status/valores ainda não salva? (o recebimento usa o que está gravado na OS)
+  const detalheAlterado =
+    !!osSelecionada &&
+    (formDetalhe.status !== osSelecionada.status ||
+      (Number(formDetalhe.valor_mao_obra) || 0) !== Number(osSelecionada.valor_mao_obra) ||
+      (Number(formDetalhe.valor_pecas) || 0) !== Number(osSelecionada.valor_pecas));
 
   return (
     <div className="space-y-6">
@@ -358,6 +595,42 @@ export default function OSPage() {
         </Card>
       </div>
 
+      {/* Indicadores da assistência técnica */}
+      <div className="grid gap-4 grid-cols-2 md:grid-cols-4">
+        <Card className="p-4 shadow-sm">
+          <div className="flex items-center gap-2 mb-1">
+            <Store size={16} className="text-indigo-500" />
+            <span className="text-[10px] font-bold text-muted-foreground uppercase">OS Internas</span>
+          </div>
+          <p className="text-2xl font-extrabold text-indigo-600">{internas.length}</p>
+          <p className="text-[11px] text-muted-foreground">{internas.filter(emAberto).length} em aberto</p>
+        </Card>
+        <Card className="p-4 shadow-sm">
+          <div className="flex items-center gap-2 mb-1">
+            <MapPin size={16} className="text-sky-500" />
+            <span className="text-[10px] font-bold text-muted-foreground uppercase">OS Externas</span>
+          </div>
+          <p className="text-2xl font-extrabold text-sky-600">{externas.length}</p>
+          <p className="text-[11px] text-muted-foreground">{externas.filter(emAberto).length} em aberto</p>
+        </Card>
+        <Card className="p-4 shadow-sm">
+          <div className="flex items-center gap-2 mb-1">
+            <Banknote size={16} className="text-emerald-500" />
+            <span className="text-[10px] font-bold text-muted-foreground uppercase">Recebido Hoje (Serviços)</span>
+          </div>
+          <p className="text-2xl font-extrabold text-emerald-600">{brl(recebidoHoje)}</p>
+          <p className="text-[11px] text-muted-foreground">só pagamentos confirmados</p>
+        </Card>
+        <Card className="p-4 shadow-sm">
+          <div className="flex items-center gap-2 mb-1">
+            <Wallet size={16} className="text-amber-500" />
+            <span className="text-[10px] font-bold text-muted-foreground uppercase">Pendentes de Pagamento</span>
+          </div>
+          <p className="text-2xl font-extrabold text-amber-500">{pendentes.length}</p>
+          <p className="text-[11px] text-muted-foreground">{brl(valorPendente)} a receber</p>
+        </Card>
+      </div>
+
       {/* Filtros */}
       <Card className="shadow-sm">
         <CardContent className="pt-4 pb-4">
@@ -372,17 +645,28 @@ export default function OSPage() {
               />
             </div>
             <div className="flex flex-wrap gap-1.5">
-              {(["todos", "Pronta para retirada", "Em manutenção", "Aguardando peças", "Em análise"] as const).map((s) => (
+              {(
+                [
+                  { valor: "todos", rotulo: "Todas" },
+                  { valor: "Em análise", rotulo: "Em análise" },
+                  { valor: "Aguardando peças", rotulo: "Aguardando peças" },
+                  { valor: "Em manutenção", rotulo: "Em manutenção" },
+                  { valor: "Pronta para retirada", rotulo: "Pronta para retirada" },
+                  { valor: "Entregue", rotulo: "Entregue" },
+                  { valor: "pendente_pagamento", rotulo: "Pendente de pagamento" },
+                  { valor: "paga", rotulo: "Paga" },
+                ] as { valor: FiltroOS; rotulo: string }[]
+              ).map((f) => (
                 <button
-                  key={s}
-                  onClick={() => setFiltroStatus(s as StatusOS | "todos")}
+                  key={f.valor}
+                  onClick={() => setFiltroStatus(f.valor)}
                   className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all border ${
-                    filtroStatus === s
+                    filtroStatus === f.valor
                       ? "bg-primary text-white border-primary shadow-sm"
                       : "border-border text-muted-foreground hover:bg-muted"
                   }`}
                 >
-                  {s === "todos" ? "Todas" : s}
+                  {f.rotulo}
                 </button>
               ))}
             </div>
@@ -417,6 +701,13 @@ export default function OSPage() {
                   <div>
                     <div className="flex items-center gap-2">
                       <span className="font-extrabold text-primary text-sm">OS #{os.numero}</span>
+                      <span
+                        className="inline-flex items-center gap-1 text-[10px] font-semibold text-muted-foreground"
+                        title={os.tipo_atendimento === "Externo" ? "Serviço externo (no endereço do cliente)" : "Serviço interno (na oficina)"}
+                      >
+                        {os.tipo_atendimento === "Externo" ? <MapPin size={10} /> : <Store size={10} />}
+                        {os.tipo_atendimento}
+                      </span>
                       {diasAberta(os) > 7 && os.status !== "Entregue" && os.status !== "Cancelada" && (
                         <AlertTriangle size={12} className="text-amber-500" />
                       )}
@@ -449,8 +740,18 @@ export default function OSPage() {
                   </div>
                 </div>
                 {os.valor_total > 0 && (
-                  <div className="flex items-center justify-between rounded-lg bg-muted/50 px-3 py-2">
-                    <span className="text-xs text-muted-foreground font-semibold">Total da OS</span>
+                  <div className="flex items-center justify-between rounded-lg bg-muted/50 px-3 py-2 gap-2">
+                    <div className="flex flex-col gap-1">
+                      <span className="text-xs text-muted-foreground font-semibold">Total da OS</span>
+                      {(situacaoPagamento(os).rotulo === "Paga" || situacaoPagamento(os).rotulo === "Pendente de pagamento") && (
+                        <Badge
+                          variant="outline"
+                          className={`text-[10px] font-bold border-none w-fit ${situacaoPagamento(os).classe}`}
+                        >
+                          {situacaoPagamento(os).rotulo}
+                        </Badge>
+                      )}
+                    </div>
                     <span className="text-sm font-extrabold text-primary">
                       R$ {Number(os.valor_total).toFixed(2).replace(".", ",")}
                     </span>
@@ -517,6 +818,82 @@ export default function OSPage() {
                   </div>
                 )}
               </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-muted-foreground">Tipo de atendimento *</label>
+                <div className="grid grid-cols-2 gap-2">
+                  {(
+                    [
+                      { valor: "Interno", titulo: "Serviço interno", desc: "Realizado na oficina da West Máquinas", Icone: Store },
+                      { valor: "Externo", titulo: "Serviço externo", desc: "Realizado no endereço do cliente", Icone: MapPin },
+                    ] as const
+                  ).map(({ valor, titulo, desc, Icone }) => (
+                    <button
+                      type="button"
+                      key={valor}
+                      onClick={() => setFormNova({ ...formNova, tipo_atendimento: valor })}
+                      className={`text-left rounded-lg border px-3 py-2 transition-all ${
+                        formNova.tipo_atendimento === valor
+                          ? "border-primary bg-primary/10"
+                          : "border-border hover:bg-muted"
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5 text-xs font-bold">
+                        <Icone size={13} /> {titulo}
+                      </span>
+                      <span className="block text-[10px] text-muted-foreground mt-0.5">{desc}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {formNova.tipo_atendimento === "Externo" && (
+                <div className="grid gap-3 rounded-lg border border-border bg-muted/30 p-3">
+                  <p className="text-[11px] font-bold text-muted-foreground uppercase">Endereço do atendimento</p>
+                  <div className="grid grid-cols-3 gap-3">
+                    <div className="col-span-2 space-y-1.5">
+                      <label className="text-xs font-semibold text-muted-foreground">Endereço *</label>
+                      <Input
+                        value={formNova.atendimento_endereco}
+                        onChange={(e) => setFormNova({ ...formNova, atendimento_endereco: e.target.value })}
+                        placeholder="Rua, avenida..."
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-semibold text-muted-foreground">Número *</label>
+                      <Input
+                        value={formNova.atendimento_numero}
+                        onChange={(e) => setFormNova({ ...formNova, atendimento_numero: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-semibold text-muted-foreground">Bairro *</label>
+                      <Input
+                        value={formNova.atendimento_bairro}
+                        onChange={(e) => setFormNova({ ...formNova, atendimento_bairro: e.target.value })}
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-semibold text-muted-foreground">Complemento</label>
+                      <Input
+                        value={formNova.atendimento_complemento}
+                        onChange={(e) => setFormNova({ ...formNova, atendimento_complemento: e.target.value })}
+                        placeholder="Opcional"
+                      />
+                    </div>
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-semibold text-muted-foreground">Observações sobre o atendimento externo</label>
+                    <Input
+                      value={formNova.atendimento_observacoes}
+                      onChange={(e) => setFormNova({ ...formNova, atendimento_observacoes: e.target.value })}
+                      placeholder="Opcional. Ex.: ponto de referência, horário combinado"
+                    />
+                  </div>
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5">
@@ -595,6 +972,44 @@ export default function OSPage() {
               </DialogHeader>
 
               <div className="grid gap-3.5 py-4 max-h-[60vh] overflow-y-auto pr-1">
+                <div className="rounded-lg border border-border bg-muted/30 p-3 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-muted-foreground uppercase">Tipo de atendimento</span>
+                    <Badge variant="outline" className="text-[10px] font-bold border-none bg-primary/10 text-primary gap-1">
+                      {osSelecionada.tipo_atendimento === "Externo" ? <MapPin size={10} /> : <Store size={10} />}
+                      {osSelecionada.tipo_atendimento === "Externo" ? "Serviço externo" : "Serviço interno"}
+                    </Badge>
+                  </div>
+                  {osSelecionada.tipo_atendimento === "Externo" && (
+                    <div className="grid gap-2.5">
+                      <div className="grid grid-cols-3 gap-2.5">
+                        <div className="col-span-2 space-y-1">
+                          <label className="text-[11px] font-semibold text-muted-foreground">Endereço *</label>
+                          <Input value={formDetalhe.atendimento_endereco} onChange={(e) => setFormDetalhe({ ...formDetalhe, atendimento_endereco: e.target.value })} />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[11px] font-semibold text-muted-foreground">Número *</label>
+                          <Input value={formDetalhe.atendimento_numero} onChange={(e) => setFormDetalhe({ ...formDetalhe, atendimento_numero: e.target.value })} />
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div className="space-y-1">
+                          <label className="text-[11px] font-semibold text-muted-foreground">Bairro *</label>
+                          <Input value={formDetalhe.atendimento_bairro} onChange={(e) => setFormDetalhe({ ...formDetalhe, atendimento_bairro: e.target.value })} />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[11px] font-semibold text-muted-foreground">Complemento</label>
+                          <Input value={formDetalhe.atendimento_complemento} onChange={(e) => setFormDetalhe({ ...formDetalhe, atendimento_complemento: e.target.value })} />
+                        </div>
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-semibold text-muted-foreground">Observações do atendimento externo</label>
+                        <Input value={formDetalhe.atendimento_observacoes} onChange={(e) => setFormDetalhe({ ...formDetalhe, atendimento_observacoes: e.target.value })} />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 <div className="space-y-1.5">
                   <label className="text-xs font-semibold text-muted-foreground">Status</label>
                   <select
@@ -626,11 +1041,11 @@ export default function OSPage() {
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1.5">
                     <label className="text-xs font-semibold text-muted-foreground">Valor mão de obra (R$)</label>
-                    <Input type="number" step="0.01" min="0" value={formDetalhe.valor_mao_obra} onChange={(e) => setFormDetalhe({ ...formDetalhe, valor_mao_obra: e.target.value })} />
+                    <Input type="number" step="0.01" min="0" disabled={osSelecionada.pagamento_status === "Pago"} value={formDetalhe.valor_mao_obra} onChange={(e) => setFormDetalhe({ ...formDetalhe, valor_mao_obra: e.target.value })} />
                   </div>
                   <div className="space-y-1.5">
                     <label className="text-xs font-semibold text-muted-foreground">Valor peças (R$)</label>
-                    <Input type="number" step="0.01" min="0" value={formDetalhe.valor_pecas} onChange={(e) => setFormDetalhe({ ...formDetalhe, valor_pecas: e.target.value })} />
+                    <Input type="number" step="0.01" min="0" disabled={osSelecionada.pagamento_status === "Pago"} value={formDetalhe.valor_pecas} onChange={(e) => setFormDetalhe({ ...formDetalhe, valor_pecas: e.target.value })} />
                   </div>
                 </div>
 
@@ -640,6 +1055,164 @@ export default function OSPage() {
                     R$ {((Number(formDetalhe.valor_mao_obra) || 0) + (Number(formDetalhe.valor_pecas) || 0)).toFixed(2).replace(".", ",")}
                   </span>
                 </div>
+                {osSelecionada.pagamento_status === "Pago" && (
+                  <p className="text-[11px] text-muted-foreground -mt-2">
+                    OS paga: os valores ficam travados. Para alterá-los, estorne o pagamento primeiro.
+                  </p>
+                )}
+
+                {/* Pagamento da OS (independente do status operacional) */}
+                {(() => {
+                  const sit = situacaoPagamento(osSelecionada);
+                  const paga = osSelecionada.pagamento_status === "Pago";
+                  const podeReceber =
+                    osSelecionada.pagamento_status === "Pendente" &&
+                    STATUS_COBRAVEIS.includes(osSelecionada.status) &&
+                    Number(osSelecionada.valor_total) > 0;
+
+                  return (
+                    <div className="rounded-lg border border-border p-3 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-[11px] font-bold text-muted-foreground uppercase">
+                          <Wallet size={13} /> Pagamento
+                        </span>
+                        <Badge variant="outline" className={`text-[10px] font-bold border-none ${sit.classe}`}>
+                          {sit.rotulo}
+                        </Badge>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-2 text-[11px]">
+                        <div>
+                          <p className="text-muted-foreground">Total da OS</p>
+                          <p className="font-semibold">{brl(osSelecionada.valor_total)}</p>
+                        </div>
+                        <div>
+                          <p className="text-muted-foreground">Já recebido</p>
+                          <p className="font-semibold text-emerald-600">{brl(osSelecionada.valor_recebido)}</p>
+                        </div>
+                        <div>
+                          <p className="text-muted-foreground">Ainda pendente</p>
+                          <p className="font-semibold text-amber-600">{brl(sit.pendente)}</p>
+                        </div>
+                      </div>
+
+                      {paga && osSelecionada.pago_em && (
+                        <p className="text-[11px] text-muted-foreground">
+                          Recebido em {osSelecionada.pagamento_forma} ·{" "}
+                          {new Date(osSelecionada.pago_em).toLocaleString("pt-BR", {
+                            timeZone: "America/Sao_Paulo",
+                            dateStyle: "short",
+                            timeStyle: "short",
+                          })}
+                        </p>
+                      )}
+
+                      {msgPagamento && (
+                        <p className={`text-xs ${msgPagamento.tipo === "erro" ? "text-destructive" : "text-emerald-600"}`}>
+                          {msgPagamento.texto}
+                        </p>
+                      )}
+
+                      {podeReceber && painelPagamento !== "receber" && (
+                        <>
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="w-full gap-1.5"
+                            disabled={detalheAlterado}
+                            onClick={() => {
+                              setMsgPagamento(null);
+                              setPainelPagamento("receber");
+                            }}
+                          >
+                            <Banknote size={14} /> Receber pagamento
+                          </Button>
+                          {detalheAlterado && (
+                            <p className="text-[11px] text-amber-600">
+                              Salve as alterações de status/valores antes de receber o pagamento.
+                            </p>
+                          )}
+                        </>
+                      )}
+
+                      {painelPagamento === "receber" && (
+                        <div className="rounded-md border border-border bg-muted/30 p-3 space-y-2">
+                          <p className="text-xs font-semibold">Forma de pagamento</p>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            {FORMAS_PAGAMENTO.map((fp) => (
+                              <button
+                                type="button"
+                                key={fp}
+                                onClick={() => setFormaPagamentoOS(fp)}
+                                className={`py-1.5 px-2 rounded-lg border text-[10px] font-semibold transition-all ${
+                                  formaPagamentoOS === fp
+                                    ? "border-primary bg-primary/10 text-primary"
+                                    : "border-border text-muted-foreground hover:bg-muted"
+                                }`}
+                              >
+                                {fp}
+                              </button>
+                            ))}
+                          </div>
+                          <p className="text-[11px] text-muted-foreground">
+                            {brl(osSelecionada.valor_total)} entram no caixa aberto assim que você confirmar. Isso não pode ser feito duas vezes para a mesma OS.
+                          </p>
+                          <div className="flex justify-end gap-2">
+                            <Button type="button" variant="outline" size="sm" disabled={processandoPagamento} onClick={() => setPainelPagamento(null)}>
+                              Cancelar
+                            </Button>
+                            <Button type="button" size="sm" className="gap-1.5" disabled={processandoPagamento} onClick={handleReceberPagamento}>
+                              {processandoPagamento ? <Loader2 size={14} className="animate-spin" /> : <Banknote size={14} />}
+                              Confirmar recebimento
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+
+                      {paga && !isAdmin && (
+                        <p className="text-[11px] text-muted-foreground">Estorno de pagamento: somente o Administrador.</p>
+                      )}
+
+                      {paga && isAdmin && painelPagamento !== "estornar" && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="w-full gap-1.5 text-destructive"
+                          onClick={() => {
+                            setMsgPagamento(null);
+                            setPainelPagamento("estornar");
+                          }}
+                        >
+                          <Undo2 size={14} /> Estornar pagamento
+                        </Button>
+                      )}
+
+                      {painelPagamento === "estornar" && (
+                        <div className="rounded-md border border-border bg-muted/30 p-3 space-y-2">
+                          <p className="text-xs font-semibold">Motivo do estorno *</p>
+                          <Input
+                            value={motivoEstorno}
+                            onChange={(e) => setMotivoEstorno(e.target.value)}
+                            placeholder="Ex.: cobrado em duplicidade, cliente desistiu"
+                          />
+                          <p className="text-[11px] text-muted-foreground">
+                            Nada é apagado: o recebimento continua no histórico e uma saída de estorno é lançada no caixa aberto. A OS volta a ficar pendente de pagamento.
+                          </p>
+                          <div className="flex justify-end gap-2">
+                            <Button type="button" variant="outline" size="sm" disabled={processandoPagamento} onClick={() => setPainelPagamento(null)}>
+                              Cancelar
+                            </Button>
+                            <Button type="button" variant="destructive" size="sm" className="gap-1.5" disabled={processandoPagamento} onClick={handleEstornarPagamento}>
+                              {processandoPagamento ? <Loader2 size={14} className="animate-spin" /> : <Undo2 size={14} />}
+                              Confirmar estorno
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 <div className="space-y-1.5">
                   <label className="text-xs font-semibold text-muted-foreground">Previsão de entrega</label>

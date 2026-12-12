@@ -109,6 +109,63 @@ interface MovimentacaoCaixa {
   motivo: string;
   data: string;
   responsavelNome: string;
+  formaPagamento: string | null;
+  observacao: string | null;
+  estornada: boolean;
+  estornoDe: string | null;
+  // Preenchido quando a movimentação nasceu do recebimento (ou estorno) de uma Ordem de Serviço
+  os: { id: string; numero: number; clienteNome: string; tipoAtendimento: string } | null;
+}
+
+// Traz junto a OS que originou a movimentação (número, tipo de atendimento e cliente)
+const SELECT_MOVIMENTACAO = "*, ordens_servico(id, numero, tipo_atendimento, clientes(nome))";
+
+function mapearMovimentacao(
+  m: Record<string, unknown>,
+  resolverNome: (responsavelId: string) => string
+): MovimentacaoCaixa {
+  type OsRaw = { id: string; numero: number; tipo_atendimento: string; clientes?: { nome: string } | { nome: string }[] | null };
+  const brutaOs = (Array.isArray(m.ordens_servico) ? m.ordens_servico[0] : m.ordens_servico) as OsRaw | null | undefined;
+  const brutoCliente = Array.isArray(brutaOs?.clientes) ? brutaOs?.clientes[0] : brutaOs?.clientes;
+
+  return {
+    id: String(m.id),
+    tipo: String(m.tipo ?? "Saída"),
+    valor: Math.abs(Number(m.valor)),
+    motivo: String(m.motivo ?? "Sem descrição"),
+    data: String(m.data),
+    responsavelNome: resolverNome(String(m.responsavel_id ?? "")),
+    formaPagamento: m.forma_pagamento ? String(m.forma_pagamento) : null,
+    observacao: m.observacao ? String(m.observacao) : null,
+    estornada: Boolean(m.estornada),
+    estornoDe: m.estorno_de ? String(m.estorno_de) : null,
+    os: brutaOs
+      ? {
+          id: brutaOs.id,
+          numero: brutaOs.numero,
+          clienteNome: brutoCliente?.nome ?? "—",
+          tipoAtendimento: brutaOs.tipo_atendimento,
+        }
+      : null,
+  };
+}
+
+/**
+ * Entrada estornada + saída do estorno se anulam. Quando as DUAS estão na mesma lista
+ * (mesmo caixa/dia), saem dos totais para não inflar Entradas e Saídas — o saldo não muda.
+ * Se só uma estiver na lista (estorno feito em outro dia), ela continua valendo: o dinheiro
+ * realmente entrou/saiu naquele dia.
+ */
+function idsDeParesEstornados(movs: MovimentacaoCaixa[]): Set<string> {
+  const idsNaLista = new Set(movs.map((m) => m.id));
+  const anulados = new Set<string>();
+  movs.forEach((m) => {
+    if (m.estornoDe && idsNaLista.has(m.estornoDe)) {
+      anulados.add(m.id);
+      anulados.add(m.estornoDe);
+    }
+  });
+  return anulados;
 }
 
 const formasPagamento = [
@@ -141,6 +198,89 @@ export default function PontoVendaPage() {
     <Suspense fallback={null}>
       <PontoVendaInner />
     </Suspense>
+  );
+}
+
+function LinhaMovimentacao({
+  m,
+  responsavel,
+  onVerOS,
+}: {
+  m: MovimentacaoCaixa;
+  responsavel: string;
+  onVerOS: (osId: string) => void;
+}) {
+  const saida = m.tipo === "Saída";
+
+  if (!m.os) {
+    return (
+      <div className="flex items-center justify-between text-xs p-2 rounded border border-border/50">
+        <div className="min-w-0 flex-1">
+          <p className="font-semibold truncate">{m.motivo}</p>
+          <p className="text-[10px] text-muted-foreground truncate">
+            {m.tipo} • {responsavel} • {hora(m.data)}
+          </p>
+        </div>
+        <p className={`font-bold ml-2 shrink-0 ${saida ? "text-red-600" : "text-blue-600"}`}>
+          {saida ? "-" : "+"} R$ {moeda(m.valor)}
+        </p>
+      </div>
+    );
+  }
+
+  // Movimentação de Assistência Técnica (recebimento ou estorno de uma OS)
+  return (
+    <div
+      className={`text-xs p-2.5 rounded border space-y-1.5 ${
+        saida
+          ? "border-red-200 bg-red-50/50 dark:border-red-900/40 dark:bg-red-950/20"
+          : "border-emerald-200 bg-emerald-50/40 dark:border-emerald-900/40 dark:bg-emerald-950/10"
+      }`}
+    >
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <p
+            className={`text-[10px] font-extrabold uppercase tracking-wide ${
+              saida ? "text-red-600" : "text-emerald-700 dark:text-emerald-400"
+            }`}
+          >
+            {saida ? "Saída — Estorno de assistência técnica" : "Entrada — Assistência técnica"}
+            {m.estornada && <span className="text-red-600"> · ESTORNADA</span>}
+          </p>
+          <p className="font-semibold">
+            OS nº {m.os.numero} — {m.os.clienteNome}
+          </p>
+        </div>
+        <p className={`font-bold shrink-0 ${saida ? "text-red-600" : "text-blue-600"}`}>
+          {saida ? "-" : "+"} R$ {moeda(m.valor)}
+        </p>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-3 gap-y-0.5 text-[10px] text-muted-foreground">
+        <span>
+          Forma de pagamento: <b className="text-foreground">{m.formaPagamento ?? "—"}</b>
+        </span>
+        <span>
+          Tipo de atendimento: <b className="text-foreground">{m.os.tipoAtendimento}</b>
+        </span>
+        <span>
+          Origem: <b className="text-foreground">Ordem de Serviço</b>
+        </span>
+        <span>
+          {responsavel} • {hora(m.data)}
+        </span>
+      </div>
+
+      {saida && m.observacao && <p className="text-[10px] text-muted-foreground">{m.observacao}</p>}
+
+      <button
+        type="button"
+        onClick={() => onVerOS(m.os!.id)}
+        className="text-[10px] font-semibold text-primary hover:underline"
+      >
+        Ver OS nº {m.os.numero} →
+      </button>
+    </div>
   );
 }
 
@@ -1087,6 +1227,7 @@ function AbaPDV({ irParaCaixa }: { irParaCaixa: () => void }) {
 // ABA 2: CAIXA — abrir, fechar, entradas, saídas e movimentações
 // ============================================================
 function AbaCaixa() {
+  const router = useRouter();
   const { user } = useAuth();
 
   const [loading, setLoading] = useState(true);
@@ -1160,7 +1301,7 @@ function AbaCaixa() {
       // Movimentações do caixa aberto (ou do dia, quando não há caixa aberto)
       let query = supabase
         .from("movimentacoes_caixa")
-        .select("*")
+        .select(SELECT_MOVIMENTACAO)
         .order("data", { ascending: false });
 
       if (caixaData) {
@@ -1172,14 +1313,9 @@ function AbaCaixa() {
       const { data: movsData } = await query;
 
       setMovimentacoes(
-        ((movsData ?? []) as Array<Record<string, unknown>>).map((m) => ({
-          id: String(m.id),
-          tipo: String(m.tipo ?? "Saída"),
-          valor: Math.abs(Number(m.valor)),
-          motivo: String(m.motivo ?? "Sem descrição"),
-          data: String(m.data),
-          responsavelNome: nomePorUsuario[String(m.responsavel_id)] ?? "—",
-        }))
+        ((movsData ?? []) as unknown as Array<Record<string, unknown>>).map((m) =>
+          mapearMovimentacao(m, (id) => nomePorUsuario[id] ?? "—")
+        )
       );
     } catch (e) {
       setErro("Erro ao carregar o caixa: " + ((e as Error)?.message ?? "erro desconhecido"));
@@ -1202,11 +1338,16 @@ function AbaCaixa() {
 
   const totalVendasLoja = vendasHoje.reduce((acc, v) => acc + v.total, 0);
   const totalMinhasVendas = minhasVendas.reduce((acc, v) => acc + v.total, 0);
+  const paresAnulados = useMemo(() => idsDeParesEstornados(movimentacoes), [movimentacoes]);
   const totalEntradas = movimentacoes
-    .filter((m) => m.tipo === "Entrada")
+    .filter((m) => m.tipo === "Entrada" && !paresAnulados.has(m.id))
     .reduce((acc, m) => acc + m.valor, 0);
   const totalSaidas = movimentacoes
-    .filter((m) => m.tipo === "Saída")
+    .filter((m) => m.tipo === "Saída" && !paresAnulados.has(m.id))
+    .reduce((acc, m) => acc + m.valor, 0);
+  // Quanto das entradas veio de Assistência Técnica (recebimentos de OS que continuam valendo)
+  const totalAssistencia = movimentacoes
+    .filter((m) => m.os && m.tipo === "Entrada" && !m.estornada)
     .reduce((acc, m) => acc + m.valor, 0);
 
   const valorAberturaCaixa = Number(caixa?.valor_abertura ?? 0);
@@ -1402,7 +1543,11 @@ function AbaCaixa() {
                 </span>
               </div>
               <p className="text-xl font-extrabold text-blue-600">R$ {moeda(totalEntradas)}</p>
-              <p className="text-[11px] text-muted-foreground mt-0.5">reforços / recebimentos</p>
+              <p className="text-[11px] text-muted-foreground mt-0.5">
+                {totalAssistencia > 0
+                  ? `inclui R$ ${moeda(totalAssistencia)} de assistência técnica`
+                  : "reforços / recebimentos"}
+              </p>
             </Card>
 
             <Card className="p-4 shadow-sm">
@@ -1522,24 +1667,12 @@ function AbaCaixa() {
                 ) : (
                   <div className="space-y-1.5 max-h-72 overflow-y-auto">
                     {movimentacoes.map((m) => (
-                      <div
+                      <LinhaMovimentacao
                         key={m.id}
-                        className="flex items-center justify-between text-xs p-2 rounded border border-border/50"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <p className="font-semibold truncate">{m.motivo}</p>
-                          <p className="text-[10px] text-muted-foreground truncate">
-                            {m.tipo} • {m.responsavelNome} • {hora(m.data)}
-                          </p>
-                        </div>
-                        <p
-                          className={`font-bold ml-2 shrink-0 ${
-                            m.tipo === "Saída" ? "text-red-600" : "text-blue-600"
-                          }`}
-                        >
-                          {m.tipo === "Saída" ? "-" : "+"} R$ {moeda(m.valor)}
-                        </p>
-                      </div>
+                        m={m}
+                        responsavel={m.responsavelNome}
+                        onVerOS={(osId) => router.push(`/os?abrir=${osId}`)}
+                      />
                     ))}
                   </div>
                 )}
@@ -1740,6 +1873,7 @@ interface CaixaHistorico {
 }
 
 function HistoricoCaixaAdmin() {
+  const router = useRouter();
   const [diaSelecionado, setDiaSelecionado] = useState<string>(hojeLocalISO());
   const [caixas, setCaixas] = useState<CaixaHistorico[]>([]);
   const [vendasDia, setVendasDia] = useState<VendaDoDia[]>([]);
@@ -1800,7 +1934,7 @@ function HistoricoCaixaAdmin() {
             .order("data", { ascending: false }),
           supabase
             .from("movimentacoes_caixa")
-            .select("*")
+            .select(SELECT_MOVIMENTACAO)
             .gte("data", inicio)
             .lte("data", fim)
             .order("data", { ascending: false }),
@@ -1825,15 +1959,11 @@ function HistoricoCaixaAdmin() {
         }))
       );
 
+      // Aqui o nome do responsável é resolvido na hora de exibir (nomeDe), por isso passamos o próprio id
       setMovsDia(
-        ((movsData ?? []) as Array<Record<string, unknown>>).map((m) => ({
-          id: String(m.id),
-          tipo: String(m.tipo ?? "Saída"),
-          valor: Math.abs(Number(m.valor)),
-          motivo: String(m.motivo ?? "Sem descrição"),
-          data: String(m.data),
-          responsavelNome: String(m.responsavel_id ?? ""),
-        }))
+        ((movsData ?? []) as unknown as Array<Record<string, unknown>>).map((m) =>
+          mapearMovimentacao(m, (id) => id)
+        )
       );
 
       setLoading(false);
@@ -1866,8 +1996,13 @@ function HistoricoCaixaAdmin() {
   const totais = useMemo(() => {
     const valorInicial = caixasDoDia.reduce((acc, c) => acc + c.valorAbertura, 0);
     const totalVendido = vendasDia.reduce((acc, v) => acc + v.total, 0);
-    const entradas = movsDia.filter((m) => m.tipo === "Entrada").reduce((a, m) => a + m.valor, 0);
-    const saidas = movsDia.filter((m) => m.tipo === "Saída").reduce((a, m) => a + m.valor, 0);
+    const anulados = idsDeParesEstornados(movsDia);
+    const entradas = movsDia
+      .filter((m) => m.tipo === "Entrada" && !anulados.has(m.id))
+      .reduce((a, m) => a + m.valor, 0);
+    const saidas = movsDia
+      .filter((m) => m.tipo === "Saída" && !anulados.has(m.id))
+      .reduce((a, m) => a + m.valor, 0);
     const saldoFinal = valorInicial + totalVendido + entradas - saidas;
 
     const temFechamento = caixasDoDia.some((c) => c.valorFechamento !== null);
@@ -2113,24 +2248,12 @@ function HistoricoCaixaAdmin() {
                 ) : (
                   <div className="space-y-1.5 max-h-64 overflow-y-auto">
                     {movsDia.map((m) => (
-                      <div
+                      <LinhaMovimentacao
                         key={m.id}
-                        className="flex items-center justify-between text-xs p-2 rounded border border-border/50"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <p className="font-semibold truncate">{m.motivo}</p>
-                          <p className="text-[10px] text-muted-foreground truncate">
-                            {m.tipo} • {nomeDe(m.responsavelNome)} • {hora(m.data)}
-                          </p>
-                        </div>
-                        <p
-                          className={`font-bold ml-2 shrink-0 ${
-                            m.tipo === "Saída" ? "text-red-600" : "text-blue-600"
-                          }`}
-                        >
-                          {m.tipo === "Saída" ? "-" : "+"} R$ {moeda(m.valor)}
-                        </p>
-                      </div>
+                        m={m}
+                        responsavel={nomeDe(m.responsavelNome)}
+                        onVerOS={(osId) => router.push(`/os?abrir=${osId}`)}
+                      />
                     ))}
                   </div>
                 )}

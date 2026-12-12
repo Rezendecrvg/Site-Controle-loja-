@@ -82,6 +82,7 @@ interface MovimentacaoRegistro {
   valor: number;
   motivo: string;
   responsavelNome: string;
+  estornoDe: string | null; // preenchido na saída que estorna um recebimento de OS
 }
 
 type Periodo = "Hoje" | "Semana" | "Mês atual" | "Ano";
@@ -196,6 +197,7 @@ export default function RelatoriosPage() {
           valor: Math.abs(Number(m.valor ?? 0)),
           motivo: String(m.motivo ?? "Sem descrição"),
           responsavelNome: nomePorUsuario[String(m.responsavel_id)] ?? "—",
+          estornoDe: m.estorno_de ? String(m.estorno_de) : null,
         }))
       );
     } catch (e) {
@@ -227,10 +229,21 @@ export default function RelatoriosPage() {
 
     const valorInicial = caixasDia.reduce((acc, c) => acc + c.valor_abertura, 0);
     const totalVendido = vendasDia.reduce((acc, v) => acc + v.total, 0);
+    // Entrada estornada + saída do estorno se anulam quando as duas caem no mesmo dia (o saldo não muda)
+    const idsDoDia = new Set(movsDia.map((m) => m.id));
+    const anulados = new Set<string>();
+    movsDia.forEach((m) => {
+      if (m.estornoDe && idsDoDia.has(m.estornoDe)) {
+        anulados.add(m.id);
+        anulados.add(m.estornoDe);
+      }
+    });
     const entradas = movsDia
-      .filter((m) => m.tipo === "Entrada")
+      .filter((m) => m.tipo === "Entrada" && !anulados.has(m.id))
       .reduce((acc, m) => acc + m.valor, 0);
-    const saidas = movsDia.filter((m) => m.tipo === "Saída").reduce((acc, m) => acc + m.valor, 0);
+    const saidas = movsDia
+      .filter((m) => m.tipo === "Saída" && !anulados.has(m.id))
+      .reduce((acc, m) => acc + m.valor, 0);
     const saldoFinal = valorInicial + totalVendido + entradas - saidas;
 
     const valorFechado = caixasDia.reduce(
