@@ -1,35 +1,46 @@
-# Ordens de Serviço + Caixa — como instalar
+# Ficha da Ordem de Serviço (PDF para o cliente)
 
 NADA foi publicado nem executado no seu Supabase. Você decide quando.
 
-## 1) Backup (por precaução)
-Supabase > Database > Backups. A migration não apaga nada, mas é boa prática.
+## O que é
+Na tela de detalhes de cada OS aparece o bloco **Ficha do Cliente**, com 4 botões:
+Visualizar ficha, Baixar PDF, Imprimir ficha e Compartilhar pelo WhatsApp.
+A ficha é um PDF A4 (azul e branco) preenchido com os dados que já estão na OS.
+É SOMENTE LEITURA: não altera valores, pagamento, status nem caixa, e não cria registros.
 
-## 2) Rodar a migration no Supabase (SQL Editor)
-Cole e rode `supabase/migrations/0012_os_atendimento_e_pagamento.sql`.
-- Pode rodar mais de uma vez sem problema.
-- Não depende da 0011.
-- Avisos "does not exist, skipping" são normais (é o DROP ... IF EXISTS).
-- OS antigas já "Entregue" ou "Cancelada" ficam como "Legado" (sem registro de pagamento).
-  Não contam como pendentes nem como recebidas.
+## Instalação (nesta ordem)
+1. Supabase > SQL Editor: rode `supabase/migrations/0013_os_tecnico_e_tipo_servico.sql`
+   (acrescenta 2 colunas opcionais na OS: técnico responsável e identificação do serviço.
+   Não mexe nos dados existentes. Pode rodar mais de uma vez.)
+2. No terminal do projeto, instale a biblioteca de PDF:
+   `npm install jspdf`      (versão testada: ^4.2.1)
+   Isso atualiza package.json e package-lock.json: envie os dois no commit.
+3. Copie para o projeto (mantendo as pastas):
+   - src/lib/ficha-os.ts            (novo)
+   - src/lib/ficha-os-pdf.ts        (novo)
+   - src/app/os/page.tsx            (substitui; feito em cima da versão com a integração do Caixa)
+   Se você mexeu em src/app/os/page.tsx depois da integração do Caixa, me mande antes de substituir.
+4. `npm run dev` e teste. Só depois, git push (o Vercel publica sozinho).
 
-## 3) Copiar os arquivos para o projeto (substituem os atuais)
-```
-src/app/os/page.tsx
-src/app/ponto-venda/page.tsx
-src/app/relatorios/page.tsx
-```
-Eles foram feitos em cima da sua versão atual (Site_loja_2.rar). Se você mexeu nesses
-3 arquivos depois de me enviar o RAR, me mande antes de substituir.
+## Logotipo
+Ainda não recebi o arquivo. Enquanto isso a ficha usa o "W" azul. Para usar o logotipo real:
+- salve o arquivo como `public/logo-west.png` (PNG, de preferência fundo transparente), ou
+- preencha `logo_url` na tabela configuracoes com o endereço público da imagem.
+Os dados da loja (telefone/endereço do cabeçalho) vêm da tabela configuracoes, se estiver preenchida.
 
-## 4) Testar local antes de publicar (npm run dev), nesta ordem
-1. Caixa / PDV > aba Caixa: abra o caixa.
-2. Ordens de Serviço > Nova OS: escolha "Serviço externo", confira que pede endereço/número/bairro.
-3. Abra a OS, status "Pronta para retirada", valor de mão de obra/peças, Salvar.
-   O caixa NÃO muda; a OS aparece como "Pendente de pagamento".
-4. Receber pagamento > forma > Confirmar. Veja na aba Caixa:
-   "Entrada — Assistência técnica / OS nº ... — Cliente / forma / tipo / origem".
-5. Tente receber de novo: não deixa. Como Administrador, teste o estorno.
+## O que cada campo usa
+- Cliente/máquina/serviço/valores/pagamento/garantia/entrega: dados da própria OS e do cadastro do cliente.
+- "Peças": só o valor (a OS não guarda a lista de peças).
+- "Observações do técnico": campo Diagnóstico técnico da OS.
+- "Técnico responsável" e "Identificação do serviço": campos novos (migration 0013). Vazios = a ficha não
+  mostra a identificação e deixa a linha do técnico em branco para escrever à mão.
+- Data de emissão: o dia em que a ficha é gerada.
+- OS antiga (sem controle de pagamento): mostra "SEM REGISTRO", nunca inventa "Pago" ou "Pendente".
+- Cor, estado geral e acessórios entregues também aparecem (se preenchidos) por já serem dados da OS.
 
-## 5) Publicar
-Só depois de testar: git add / commit / push (o Vercel publica sozinho).
+## As duas cláusulas
+Estão fixas no código (src/lib/ficha-os.ts) e protegidas: se o texto for alterado ou removido, a ficha NÃO é gerada.
+Aparecem no rodapé da última página de todas as fichas, com o texto exato que você enviou (sem as aspas).
+
+## Exemplos
+Pasta exemplos_ficha: 3 PDFs com dados fictícios para você ver o visual.

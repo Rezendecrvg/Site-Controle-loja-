@@ -1,9 +1,19 @@
 "use client";
 
-import React, { useEffect, useState, useCallback, useMemo } from "react";
+import React, { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/lib/auth-context";
 import { inicioDoDiaLocalISO } from "@/lib/date-utils";
+import {
+  montarFichaOS,
+  compartilharFicha,
+  nomeArquivoFicha,
+  type AmbienteCompartilhar,
+  type ClienteParaFicha,
+  type FichaOS,
+  type LojaParaFicha,
+} from "@/lib/ficha-os";
+import { gerarPDFFicha, carregarLogoFicha } from "@/lib/ficha-os-pdf";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -32,6 +42,12 @@ import {
   Wallet,
   Undo2,
   Banknote,
+  FileText,
+  Download,
+  Printer,
+  MessageCircle,
+  ArrowLeft,
+  Eye,
 } from "lucide-react";
 
 type StatusOS =
@@ -115,7 +131,23 @@ interface OS {
   valor_recebido: number;
   pagamento_forma: string | null;
   pago_em: string | null;
+  tecnico_responsavel: string | null;
+  tipo_servico: string | null;
   clientes?: { nome: string; telefone: string | null } | null;
+}
+
+const TIPOS_SERVICO = ["Garantia", "Serviço particular", "Reclamação"] as const;
+
+/** Baixa um arquivo gerado no navegador (não grava nada no servidor). */
+function baixarBlob(blob: Blob, nome: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = nome;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 // Estados em que a OS já pode ser cobrada (o pagamento é independente do status operacional)
@@ -140,6 +172,8 @@ const FORM_NOVA_VAZIO = {
   atendimento_bairro: "",
   atendimento_complemento: "",
   atendimento_observacoes: "",
+  tecnico_responsavel: "",
+  tipo_servico: "",
 };
 
 export default function OSPage() {
@@ -179,7 +213,17 @@ export default function OSPage() {
     atendimento_bairro: "",
     atendimento_complemento: "",
     atendimento_observacoes: "",
+    tecnico_responsavel: "",
+    tipo_servico: "",
   });
+
+  // Ficha do cliente (PDF gerado no navegador; somente leitura, não grava nada)
+  const [ficha, setFicha] = useState<{ ficha: FichaOS; blob: Blob; url: string; telefone: string } | null>(null);
+  const [fichaStatus, setFichaStatus] = useState<"idle" | "gerando" | "erro">("idle");
+  const [fichaMsg, setFichaMsg] = useState<{ tipo: "erro" | "ok"; texto: string } | null>(null);
+  const [modoFicha, setModoFicha] = useState(false);
+  const fichaSeq = useRef(0);
+  const fichaUrlRef = useRef<string | null>(null);
 
   // Recebimento / estorno (painel dentro do diálogo de detalhes)
   const [painelPagamento, setPainelPagamento] = useState<null | "receber" | "estornar">(null);
@@ -287,6 +331,8 @@ export default function OSPage() {
       atendimento_bairro: externo ? formNova.atendimento_bairro.trim() : null,
       atendimento_complemento: externo ? formNova.atendimento_complemento.trim() || null : null,
       atendimento_observacoes: externo ? formNova.atendimento_observacoes.trim() || null : null,
+      tecnico_responsavel: formNova.tecnico_responsavel.trim() || null,
+      tipo_servico: formNova.tipo_servico || null,
     });
 
     setSalvandoNova(false);
@@ -298,7 +344,38 @@ export default function OSPage() {
     carregarDados();
   };
 
+  // Busca os dados atuais (só leitura) e gera o PDF da ficha. Fica pronto antes do clique,
+  // para o compartilhamento do aparelho ocorrer imediatamente no toque do usuário.
+  const prepararFicha = async (os: OS) => {
+    const seq = ++fichaSeq.current;
+    setFichaStatus("gerando");
+    setFichaMsg(null);
+    try {
+      const [{ data: cli, error: erroCli }, { data: cfg }] = await Promise.all([
+        supabase.from("clientes").select("*").eq("id", os.cliente_id).single(),
+        supabase.from("configuracoes").select("*").limit(1).maybeSingle(),
+      ]);
+      if (erroCli || !cli) throw new Error(erroCli?.message ?? "Cliente da OS não encontrado.");
+      const dados = montarFichaOS(os, cli as ClienteParaFicha, (cfg ?? null) as LojaParaFicha | null);
+      const logo = await carregarLogoFicha([(cfg as { logo_url?: string | null } | null)?.logo_url, "/logo-west.png"]);
+      const blob = await gerarPDFFicha(dados, logo);
+      if (seq !== fichaSeq.current) return; // chegou uma versão mais nova
+      const url = URL.createObjectURL(blob);
+      if (fichaUrlRef.current) URL.revokeObjectURL(fichaUrlRef.current);
+      fichaUrlRef.current = url;
+      setFicha({ ficha: dados, blob, url, telefone: (cli.whatsapp || cli.telefone || "") as string });
+      setFichaStatus("idle");
+    } catch (e) {
+      if (seq !== fichaSeq.current) return;
+      setFichaStatus("erro");
+      setFichaMsg({ tipo: "erro", texto: "Não foi possível preparar a ficha: " + (e instanceof Error ? e.message : "erro desconhecido") });
+    }
+  };
+
   const abrirDetalhe = (os: OS) => {
+    setFicha(null);
+    setModoFicha(false);
+    void prepararFicha(os);
     setOsSelecionada(os);
     setFormDetalhe({
       status: os.status,
@@ -312,6 +389,8 @@ export default function OSPage() {
       atendimento_bairro: os.atendimento_bairro ?? "",
       atendimento_complemento: os.atendimento_complemento ?? "",
       atendimento_observacoes: os.atendimento_observacoes ?? "",
+      tecnico_responsavel: os.tecnico_responsavel ?? "",
+      tipo_servico: os.tipo_servico ?? "",
     });
     setErro(null);
     setPainelPagamento(null);
@@ -363,6 +442,8 @@ export default function OSPage() {
       diagnostico: formDetalhe.diagnostico.trim() || null,
       servico_executado: formDetalhe.servico_executado.trim() || null,
       previsao_entrega: formDetalhe.previsao_entrega || null,
+      tecnico_responsavel: formDetalhe.tecnico_responsavel.trim() || null,
+      tipo_servico: formDetalhe.tipo_servico || null,
     };
 
     // OS já paga tem os valores "congelados" (só mudam depois de estornar o pagamento)
@@ -428,7 +509,10 @@ export default function OSPage() {
 
   const recarregarSelecionada = async (id: string) => {
     const { data } = await supabase.from("ordens_servico").select("*, clientes(nome, telefone)").eq("id", id).single();
-    if (data) setOsSelecionada(data as unknown as OS);
+    if (data) {
+      setOsSelecionada(data as unknown as OS);
+      void prepararFicha(data as unknown as OS);
+    }
   };
 
   const handleReceberPagamento = async () => {
@@ -544,6 +628,84 @@ export default function OSPage() {
     (formDetalhe.status !== osSelecionada.status ||
       (Number(formDetalhe.valor_mao_obra) || 0) !== Number(osSelecionada.valor_mao_obra) ||
       (Number(formDetalhe.valor_pecas) || 0) !== Number(osSelecionada.valor_pecas));
+
+  // A ficha usa os dados SALVOS da OS; avisa quando há edição ainda não salva
+  const fichaDesatualizada =
+    !!osSelecionada &&
+    (detalheAlterado ||
+      formDetalhe.diagnostico.trim() !== (osSelecionada.diagnostico ?? "").trim() ||
+      formDetalhe.servico_executado.trim() !== (osSelecionada.servico_executado ?? "").trim() ||
+      formDetalhe.tecnico_responsavel.trim() !== (osSelecionada.tecnico_responsavel ?? "").trim() ||
+      (formDetalhe.tipo_servico || "") !== (osSelecionada.tipo_servico ?? ""));
+
+  const semVisualizadorPDF = typeof navigator !== "undefined" && navigator.pdfViewerEnabled === false;
+
+  const visualizarFicha = () => {
+    if (!ficha) return;
+    if (semVisualizadorPDF) {
+      window.open(ficha.url, "_blank"); // celular: abre no leitor de PDF do aparelho
+      return;
+    }
+    setModoFicha(true);
+  };
+
+  const baixarFicha = () => {
+    if (!ficha) return;
+    baixarBlob(ficha.blob, nomeArquivoFicha(ficha.ficha));
+    setFichaMsg({ tipo: "ok", texto: "PDF baixado." });
+  };
+
+  const imprimirFicha = () => {
+    if (!ficha) return;
+    if (semVisualizadorPDF) {
+      window.open(ficha.url, "_blank");
+      return;
+    }
+    const frame = document.createElement("iframe");
+    frame.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0;";
+    frame.src = ficha.url;
+    frame.onload = () => {
+      try {
+        frame.contentWindow?.focus();
+        frame.contentWindow?.print();
+      } catch {
+        window.open(ficha.url, "_blank");
+      }
+      setTimeout(() => frame.remove(), 60000);
+    };
+    document.body.appendChild(frame);
+  };
+
+  const compartilharWhats = async () => {
+    if (!ficha) return;
+    const resultado = await compartilharFicha(ficha.ficha, ficha.blob, ficha.telefone, {
+      nav: navigator as unknown as AmbienteCompartilhar["nav"],
+      baixar: baixarBlob,
+      abrirUrl: (url) => window.open(url, "_blank"),
+    });
+    if (resultado === "compartilhado") setFichaMsg({ tipo: "ok", texto: "Ficha enviada ao compartilhamento do aparelho." });
+    else if (resultado === "baixado_e_conversa_aberta")
+      setFichaMsg({ tipo: "ok", texto: "PDF baixado e conversa do cliente aberta. Anexe o arquivo baixado na conversa." });
+    else if (resultado === "baixado")
+      setFichaMsg({ tipo: "ok", texto: "PDF baixado. Este cliente não tem telefone cadastrado para abrir a conversa." });
+  };
+
+  const botoesFicha = () => (
+    <div className="grid grid-cols-2 gap-1.5">
+      <Button type="button" variant="outline" size="sm" className="gap-1.5" disabled={!ficha} onClick={visualizarFicha}>
+        <Eye size={14} /> Visualizar ficha
+      </Button>
+      <Button type="button" variant="outline" size="sm" className="gap-1.5" disabled={!ficha} onClick={baixarFicha}>
+        <Download size={14} /> Baixar PDF
+      </Button>
+      <Button type="button" variant="outline" size="sm" className="gap-1.5" disabled={!ficha} onClick={imprimirFicha}>
+        <Printer size={14} /> Imprimir ficha
+      </Button>
+      <Button type="button" size="sm" className="gap-1.5 bg-green-600 hover:bg-green-700 text-white" disabled={!ficha} onClick={compartilharWhats}>
+        <MessageCircle size={14} /> Compartilhar pelo WhatsApp
+      </Button>
+    </div>
+  );
 
   return (
     <div className="space-y-6">
@@ -943,6 +1105,30 @@ export default function OSPage() {
                 </div>
               </div>
 
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-semibold text-muted-foreground">Técnico responsável</label>
+                  <Input
+                    value={formNova.tecnico_responsavel}
+                    onChange={(e) => setFormNova({ ...formNova, tecnico_responsavel: e.target.value })}
+                    placeholder="Opcional"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-xs font-semibold text-muted-foreground">Identificação do serviço</label>
+                  <select
+                    value={formNova.tipo_servico}
+                    onChange={(e) => setFormNova({ ...formNova, tipo_servico: e.target.value })}
+                    className="h-9 w-full rounded-md border border-input bg-transparent px-2.5 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <option value="">Não informado</option>
+                    {TIPOS_SERVICO.map((t) => (
+                      <option key={t} value={t}>{t}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
               {erro && <p className="text-xs text-destructive">{erro}</p>}
             </div>
 
@@ -960,9 +1146,35 @@ export default function OSPage() {
       </Dialog>
 
       {/* Dialog Detalhe / Atualizar Status */}
-      <Dialog open={dialogDetalheAberto} onOpenChange={setDialogDetalheAberto}>
-        <DialogContent className="sm:max-w-lg">
-          {osSelecionada && (
+      <Dialog
+        open={dialogDetalheAberto}
+        onOpenChange={(aberto) => {
+          setDialogDetalheAberto(aberto);
+          if (!aberto) setModoFicha(false);
+        }}
+      >
+        <DialogContent className={modoFicha ? "sm:max-w-4xl" : "sm:max-w-lg"}>
+          {osSelecionada && modoFicha && ficha && (
+            <div>
+              <DialogHeader>
+                <DialogTitle>Ficha da OS #{osSelecionada.numero}</DialogTitle>
+                <DialogDescription>É este PDF que será impresso e enviado ao cliente.</DialogDescription>
+              </DialogHeader>
+              <div className="py-3">
+                <iframe title={`Ficha da OS ${osSelecionada.numero}`} src={ficha.url} className="w-full h-[66vh] rounded-md border border-border bg-white" />
+              </div>
+              {fichaMsg && (
+                <p className={`text-xs pb-2 ${fichaMsg.tipo === "erro" ? "text-destructive" : "text-emerald-600"}`}>{fichaMsg.texto}</p>
+              )}
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={() => setModoFicha(false)}>
+                  <ArrowLeft size={14} /> Voltar para a OS
+                </Button>
+                <div className="sm:w-[28rem]">{botoesFicha()}</div>
+              </div>
+            </div>
+          )}
+          {osSelecionada && !modoFicha && (
             <form onSubmit={handleSalvarDetalhe}>
               <DialogHeader>
                 <DialogTitle>OS #{osSelecionada.numero} — {osSelecionada.clientes?.nome}</DialogTitle>
@@ -972,6 +1184,34 @@ export default function OSPage() {
               </DialogHeader>
 
               <div className="grid gap-3.5 py-4 max-h-[60vh] overflow-y-auto pr-1">
+                {/* Ficha do Cliente: PDF para visualizar, baixar, imprimir e compartilhar (não altera a OS nem o caixa) */}
+                <div className="rounded-lg border border-primary/30 bg-primary/5 p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-[11px] font-bold text-primary uppercase">
+                      <FileText size={13} /> Ficha do Cliente
+                    </span>
+                    {fichaStatus === "gerando" && (
+                      <span className="flex items-center gap-1 text-[10px] text-muted-foreground">
+                        <Loader2 size={11} className="animate-spin" /> preparando ficha...
+                      </span>
+                    )}
+                  </div>
+                  {botoesFicha()}
+                  {fichaDesatualizada && (
+                    <p className="text-[11px] text-amber-600">
+                      A ficha usa os dados salvos da OS. Há alterações ainda não salvas aqui; salve para elas entrarem na ficha.
+                    </p>
+                  )}
+                  {fichaStatus === "erro" && (
+                    <Button type="button" variant="outline" size="sm" onClick={() => void prepararFicha(osSelecionada)}>
+                      Tentar de novo
+                    </Button>
+                  )}
+                  {fichaMsg && (
+                    <p className={`text-[11px] ${fichaMsg.tipo === "erro" ? "text-destructive" : "text-emerald-600"}`}>{fichaMsg.texto}</p>
+                  )}
+                </div>
+
                 <div className="rounded-lg border border-border bg-muted/30 p-3 space-y-2.5">
                   <div className="flex items-center justify-between">
                     <span className="text-[11px] font-bold text-muted-foreground uppercase">Tipo de atendimento</span>
@@ -1036,6 +1276,30 @@ export default function OSPage() {
                 <div className="space-y-1.5">
                   <label className="text-xs font-semibold text-muted-foreground">Serviço executado</label>
                   <Input value={formDetalhe.servico_executado} onChange={(e) => setFormDetalhe({ ...formDetalhe, servico_executado: e.target.value })} />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-semibold text-muted-foreground">Técnico responsável</label>
+                    <Input
+                      value={formDetalhe.tecnico_responsavel}
+                      onChange={(e) => setFormDetalhe({ ...formDetalhe, tecnico_responsavel: e.target.value })}
+                      placeholder="Nome do técnico"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-semibold text-muted-foreground">Identificação do serviço</label>
+                    <select
+                      value={formDetalhe.tipo_servico}
+                      onChange={(e) => setFormDetalhe({ ...formDetalhe, tipo_servico: e.target.value })}
+                      className="h-9 w-full rounded-md border border-input bg-transparent px-2.5 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <option value="">Não informado</option>
+                      {TIPOS_SERVICO.map((t) => (
+                        <option key={t} value={t}>{t}</option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-3">
